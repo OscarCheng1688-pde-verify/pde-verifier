@@ -1,0 +1,98 @@
+# 审查者的独立验证工作流。放在审查者自己的仓库（独立的 GitHub 组织下），研究助手的令牌碰不到。
+# 由 /srv/pde-lab/bin/remote-verify.sh 触发：从干净环境检出被审仓库的指定提交，用本仓库里的
+# check-lean.sh（而不是被审仓库自带的副本）构建并检查。
+name: verify
+run-name: "verify ${{ inputs.repo }}@${{ inputs.commit }} [${{ inputs.request_id }}]"
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "被审仓库 owner/name"
+        required: true
+        type: string
+      commit:
+        description: "40 位提交号"
+        required: true
+        type: string
+      lean_dir:
+        description: "Lean 项目所在子目录"
+        required: false
+        default: "lean"
+        type: string
+      claims:
+        description: "额外要检查公理的完整声明名，空格分隔"
+        required: false
+        default: ""
+        type: string
+      extra_b64:
+        description: "审查者追加的 Lean 文件（base64）"
+        required: false
+        default: ""
+        type: string
+      request_id:
+        description: "用于找回这次运行的编号"
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: verifier
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo }}
+          ref: ${{ inputs.commit }}
+          path: target
+          persist-credentials: false
+      - name: 核对提交号
+        env:
+          WANT: ${{ inputs.commit }}
+        run: |
+          got=$(git -C target rev-parse HEAD)
+          echo "want=$WANT got=$got"
+          test "$got" = "$WANT"
+      - name: 核对工具链与依赖来源
+        env:
+          LEAN_DIR: ${{ inputs.lean_dir }}
+        run: |
+          # 防止用改过的 Lean 或改过的 Mathlib 让证明“通过”：
+          # 只接受 lakefile.toml（不执行任意代码），官方 Lean 工具链，唯一依赖为官方 Mathlib。
+          cd "target/$LEAN_DIR"
+          test -f lakefile.toml || { echo "::error::缺少 lakefile.toml"; exit 1; }
+          test ! -f lakefile.lean || { echo "::error::不接受 lakefile.lean"; exit 1; }
+          grep -qE '^leanprover/lean4:v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$' lean-toolchain \
+            || { echo "::error::lean-toolchain 不是官方版本：$(cat lean-toolchain)"; exit 1; }
+          test "$(grep -c '^\[\[require\]\]' lakefile.toml)" = 1 || { echo "::error::只允许一个依赖（Mathlib）"; exit 1; }
+          grep -qE '^git\s*=\s*"https://github.com/leanprover-community/mathlib4(\.git)?"' lakefile.toml \
+            || { echo "::error::Mathlib 必须来自官方仓库"; exit 1; }
+          echo "toolchain: $(cat lean-toolchain)"; grep -E '^(git|rev)\s*=' lakefile.toml
+      - name: 安装 elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: 写入审查者追加文件
+        if: ${{ inputs.extra_b64 != '' }}
+        env:
+          B64: ${{ inputs.extra_b64 }}
+          LEAN_DIR: ${{ inputs.lean_dir }}
+        run: printf '%s' "$B64" | base64 -d > "target/$LEAN_DIR/.pde_reviewer_extra.lean"
+      - name: 构建与检查
+        env:
+          LEAN_DIR: ${{ inputs.lean_dir }}
+          EXTRA_CLAIMS: ${{ inputs.claims }}
+        run: |
+          if [ -f "target/$LEAN_DIR/.pde_reviewer_extra.lean" ]; then export EXTRA_FILE=.pde_reviewer_extra.lean; fi
+          rc=0
+          bash verifier/check-lean.sh "target/$LEAN_DIR" "$GITHUB_WORKSPACE/report.md" || rc=$?
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verify-report
+          path: report.md
